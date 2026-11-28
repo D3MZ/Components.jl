@@ -379,3 +379,24 @@ end
     delete!(proposed, :audit)
     @test Components.dependencychanges(dependencies, proposed) == Set((:sessions, :audit, :tracing))
 end
+
+@testset "Lifecycle scope" begin
+    runtime = Runtime()
+
+    journal = Component(:journal; provides=(Journal,)) do
+        @test snapshot(runtime).status === :changing
+        @test_throws ArgumentError reconfigure!(runtime)
+        @test_throws ArgumentError runtime[Journal]
+        @test_throws ArgumentError close(runtime)
+
+        MemoryJournal(1), Returns(nothing)
+    end
+
+    try
+        register!(runtime, journal)
+        @test snapshot(runtime).status === :ready
+        @test runtime[Journal].version == 1
+    finally
+        close(runtime)
+    end
+end
