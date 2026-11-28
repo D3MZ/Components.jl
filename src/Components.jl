@@ -4,6 +4,7 @@ import Base: replace!
 
 export Component, Runtime, register!, unregister!, replace!, reconfigure!, snapshot
 public dependencyclosures, dependencyclosure, dependentclosure, dependencylayer, isdependencyindependent, topologicalorder, dependencychanges
+public changedcomponents, affectedcomponents, activationorder, shutdownorder
 
 const Scope = Tuple{Vararg{Symbol}}
 const Key = Tuple{Scope,Symbol}
@@ -62,6 +63,14 @@ function dependencychanges(previous, proposed)
     symdiff(before, after) ∪ filter(component -> previous[component] ≠ proposed[component], before ∩ after)
 end
 
+changedcomponents(previous, proposed, replaced, unavailable) = unavailable ∪ replaced ∪ dependencychanges(previous, proposed)
+
+affectedcomponents(closures, changed) = changed ∪ dependentclosure(closures, changed)
+
+activationorder(order, affected) = filter(in(affected), order)
+
+shutdownorder(order, affected, constructed) = reverse(activationorder(order, affected ∩ constructed))
+
 struct Configuration
     components::Dict{Key,Component}
     providers::Dict{Binding,Key}
@@ -107,11 +116,11 @@ end
 
 function reconcile!(state::State, proposed::Configuration, replaced=())
     previous = state.configuration
-    changed = state.unavailable ∪ Set{Key}(replaced) ∪ dependencychanges(previous.dependencies, proposed.dependencies)
-    affected = changed ∪ dependentclosure(proposed.closures, changed)
+    changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, state.unavailable)
+    affected = affectedcomponents(proposed.closures, changed)
 
-    stop = filter(in(affected ∩ keys(state.instances)), reverse(previous.order))
-    start = filter(in(affected), proposed.order)
+    stop = shutdownorder(previous.order, affected, keys(state.instances))
+    start = activationorder(proposed.order, affected)
 
     state.status = :changing
 
