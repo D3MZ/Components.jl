@@ -3,6 +3,7 @@ module Components
 import Base: replace!
 
 export Component, Runtime, register!, unregister!, replace!, reconfigure!, snapshot
+public dependencyclosures, dependencyclosure, dependentclosure, dependencylayer, isdependencyindependent, topologicalorder, dependencychanges
 
 const Scope = Tuple{Vararg{Symbol}}
 const Key = Tuple{Scope,Symbol}
@@ -30,12 +31,35 @@ function resolve(providers, scope::Scope, contract, realms)
     end
 end
 
-function closure!(closures, dependencies, key, path=())
-    key ∉ path || throw(ArgumentError("Dependency cycle: $key"))
+# Dependency algebra
 
-    get!(closures, key) do
-        ∪(Set{Key}((key,)), (closure!(closures, dependencies, dependency, (path..., key)) for dependency in dependencies[key])...)
+function dependencyclosure!(closures::AbstractDict{K,Set{K}}, dependencies, component, path=()) where K
+    component ∉ path || throw(ArgumentError("Dependency cycle: $component"))
+
+    get!(closures, component) do
+        ∪(Set{K}((component,)), (dependencyclosure!(closures, dependencies, dependency, (path..., component)) for dependency in dependencies[component])...)
     end
+end
+
+function dependencyclosures(dependencies::AbstractDict{K}) where K
+    closures = Dict{K,Set{K}}()
+    foreach(component -> dependencyclosure!(closures, dependencies, component), keys(dependencies))
+    closures
+end
+
+dependencyclosure(closures::AbstractDict{K}, selected) where K = ∪(Set{K}(), (closures[component] for component in selected)...)
+
+dependentclosure(closures::AbstractDict{K}, selected::AbstractSet) where K = Set{K}(component for (component, closure) in closures if !isdisjoint(closure, selected))
+
+dependencylayer(closures::AbstractDict{K}, cardinality) where K = Set{K}(component for (component, closure) in closures if length(closure) == cardinality)
+
+isdependencyindependent(closures, firstcomponent, secondcomponent) = firstcomponent ∉ closures[secondcomponent] && secondcomponent ∉ closures[firstcomponent]
+
+topologicalorder(closures) = sort(keys(closures); by=component -> (length(closures[component]), component))
+
+function dependencychanges(previous, proposed)
+    before, after = keys(previous), keys(proposed)
+    symdiff(before, after) ∪ filter(component -> previous[component] ≠ proposed[component], before ∩ after)
 end
 
 struct Configuration
@@ -58,10 +82,8 @@ function Configuration(declarations, realms=RealmMap())
     providers = Dict{Binding,Key}(bindings)
     dependencies = Dict(key => Key[resolve(providers, component.scope, contract, realms) for contract in component.requires] for (key, component) in components)
 
-    closures = Dict{Key,Set{Key}}()
-    foreach(key -> closure!(closures, dependencies, key), keys(components))
-
-    order = sort(keys(components); by=key -> (length(closures[key]), key))
+    closures = dependencyclosures(dependencies)
+    order = topologicalorder(closures)
 
     Configuration(components, providers, dependencies, closures, order, realms)
 end
@@ -85,11 +107,8 @@ end
 
 function reconcile!(state::State, proposed::Configuration, replaced=())
     previous = state.configuration
-    before, after = keys(previous.components), keys(proposed.components)
-
-    changed = state.unavailable ∪ Set{Key}(replaced) ∪ symdiff(before, after) ∪ filter(key -> previous.dependencies[key] ≠ proposed.dependencies[key], before ∩ after)
-
-    affected = changed ∪ Set(key for (key, closure) in proposed.closures if !isdisjoint(closure, changed))
+    changed = state.unavailable ∪ Set{Key}(replaced) ∪ dependencychanges(previous.dependencies, proposed.dependencies)
+    affected = changed ∪ dependentclosure(proposed.closures, changed)
 
     stop = filter(in(affected ∩ keys(state.instances)), reverse(previous.order))
     start = filter(in(affected), proposed.order)
