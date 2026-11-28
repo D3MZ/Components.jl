@@ -102,10 +102,34 @@ C(v)=\{v\}\cup\bigcup_{u\in D(v)}C(u).
 ```
 
 ```julia
-∪(Set{Key}((key,)), (closure!(closures, dependencies, dependency, (path..., key)) for dependency in dependencies[key])...)
+∪(Set{K}((component,)), (dependencyclosure!(closures, dependencies, dependency, (path..., component)) for dependency in dependencies[component])...)
 ```
 
-Closures are memoized. Missing bindings, duplicate identities, duplicate providers and cycles invalidate the configuration before initialization or teardown.
+`dependencyclosures(dependencies)` computes and memoizes $C(v)$ for every vertex. Missing bindings, duplicate identities, duplicate providers and cycles invalidate the configuration before initialization or teardown.
+
+For a selection $S\subseteq V$, the required dependency closure is
+
+```math
+C(S)=\bigcup_{v\in S}C(v).
+```
+
+```julia
+dependencyclosure(closures::AbstractDict{K}, selected) where K = ∪(Set{K}(), (closures[component] for component in selected)...)
+```
+
+The reverse dependency closure identifies all vertices depending on at least one selected vertex:
+
+```math
+C^{-1}(S)=\{v\in V:C(v)\cap S\ne\varnothing\}.
+```
+
+Here $C^{-1}$ denotes reverse reachability, not an inverse function.
+
+```julia
+dependentclosure(closures::AbstractDict{K}, selected::AbstractSet) where K = Set{K}(component for (component, closure) in closures if !isdisjoint(closure, selected))
+```
+
+Both closures include the selected vertices that belong to the graph. Selecting components for a profile is a dependency-closure query on a validated catalog, not a separate orchestration mechanism.
 
 ## Ordering
 
@@ -121,7 +145,7 @@ A topological ordering therefore follows directly from sorting by closure cardin
 ```
 
 ```julia
-order = sort(keys(components); by=key -> (length(closures[key]), key))
+topologicalorder(closures) = sort(keys(closures); by=component -> (length(closures[component]), component))
 ```
 
 Initialization follows $\pi$; shutdown follows $\mathrm{reverse}(\pi)$.
@@ -131,26 +155,55 @@ u\in D(v)\implies
 \mathrm{finish}(g_v)\leq\mathrm{start}(g_u).
 ```
 
+## Dependency layers
+
+A dependency layer is the set of vertices with closure cardinality $k$:
+
+```math
+L(k)=\{v\in V:|C(v)|=k\}.
+```
+
+```julia
+dependencylayer(closures::AbstractDict{K}, cardinality) where K = Set{K}(component for (component, closure) in closures if length(closure) == cardinality)
+```
+
+The dependency-independence predicate is
+
+```math
+\operatorname{independent}(u,v)\iff u\notin C(v)\land v\notin C(u).
+```
+
+```julia
+isdependencyindependent(closures, firstcomponent, secondcomponent) = firstcomponent ∉ closures[secondcomponent] && secondcomponent ∉ closures[firstcomponent]
+```
+
+Distinct vertices within a layer are dependency-independent. This does not establish independence of their effects. Lifecycle execution remains sequential.
+
 ## Reconfiguration
 
 Given old and new configurations with vertex sets $V_0,V_1$, let $Q$ be the explicitly replaced identities and $U$ the unavailable identities from previous failures.
 
 ```math
 \begin{aligned}
-\Delta &= U\cup Q\cup(V_0\triangle V_1)
-\\     &\quad{}\cup\{v\in V_0\cap V_1:D_0(v)\ne D_1(v)\}.
+\delta(D_0,D_1)&=(V_0\triangle V_1)\cup\{v\in V_0\cap V_1:D_0(v)\ne D_1(v)\}\\
+\Delta &= U\cup Q\cup\delta(D_0,D_1).
 \end{aligned}
 ```
 
 The affected identities are
 
 ```math
-A=\Delta\cup\{v\in V_1:C_1(v)\cap\Delta\ne\varnothing\}.
+A=\Delta\cup C_1^{-1}(\Delta).
 ```
 
 ```julia
-changed = state.unavailable ∪ Set{Key}(replaced) ∪ symdiff(before, after) ∪ filter(key -> previous.dependencies[key] ≠ proposed.dependencies[key], before ∩ after)
-affected = changed ∪ Set(key for (key, closure) in proposed.closures if !isdisjoint(closure, changed))
+function dependencychanges(previous, proposed)
+    before, after = keys(previous), keys(proposed)
+    symdiff(before, after) ∪ filter(component -> previous[component] ≠ proposed[component], before ∩ after)
+end
+
+changed = state.unavailable ∪ Set{Key}(replaced) ∪ dependencychanges(previous.dependencies, proposed.dependencies)
+affected = changed ∪ dependentclosure(proposed.closures, changed)
 ```
 
 Let $I$ be the identities of currently constructed instances, and let $\pi|_S$ denote restriction of a sequence to a set $S$.
