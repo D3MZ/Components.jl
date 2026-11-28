@@ -222,14 +222,14 @@ activationorder(order, affected) = filter(in(affected), order)
 shutdownorder(order, affected, constructed) = reverse(activationorder(order, affected ∩ constructed))
 ```
 
-Reconciliation applies the formulas:
+The lifecycle plan is a pure function of the two configurations and the instance sets:
 
 ```julia
-changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, state.unavailable)
-affected = affectedcomponents(proposed.closures, changed)
-
-stop = shutdownorder(previous.order, affected, keys(state.instances))
-start = activationorder(proposed.order, affected)
+function lifecycleplan(previous::Configuration, proposed::Configuration, constructed, unavailable, replaced=())
+    changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, unavailable)
+    affected = affectedcomponents(proposed.closures, changed)
+    (; affected, stop=shutdownorder(previous.order, affected, constructed), start=activationorder(proposed.order, affected))
+end
 ```
 
 Stop all affected old instances before starting their replacements. Unaffected instances retain their identity. Each constructed instance receives a monotonically increasing generation.
@@ -285,23 +285,43 @@ Independence includes shared resources and external effects, not merely the abse
 
 ## Failure boundary
 
-For an unsuccessful transition with affected identities $A$, the unavailable set $U$ becomes
+Before executing a validated plan with affected identities $A$, mark those identities unavailable:
 
 ```math
-U'=U\cup A,
-\qquad
-I_{\mathrm{accessible}}=I\setminus U'.
+U_1=U_0\cup A.
+```
+
+After successful execution:
+
+```math
+U_2=U_1\setminus A.
+```
+
+An exception interrupts execution before the subtraction. No exception classification or separate recovery algorithm is needed. Accessible instances are
+
+```math
+I_{\mathrm{accessible}}=I\setminus U.
 ```
 
 ```julia
-union!(state.unavailable, affected)
+function reconcile!(state::State, proposed::Configuration, replaced=())
+    plan = lifecycleplan(state.configuration, proposed, keys(state.instances), state.unavailable, replaced)
+    union!(state.unavailable, plan.affected)
+    state.status = :failed
+
+    Base.task_local_storage(state, :changing) do
+        executelifecycle!(state, proposed, plan)
+    end
+
+    setdiff!(state.unavailable, plan.affected)
+    state.status = :ready
+    state
+end
 ```
 
-This conservatively quarantines the affected transition. Unaffected instances remain accessible. Explicit reconfiguration includes $U$ in $\Delta$ and uses the same dependency ordering. On success:
+The task-local scope marks the transition in progress and is restored by Julia when execution exits. The runtime defaults to failed until completion. Exceptions propagate directly. The mathematical plan is independent of synchronization and lifecycle effects.
 
-```math
-U'=\varnothing.
-```
+Explicit reconfiguration includes $U$ in $\Delta$ and uses the same dependency ordering.
 
 ```julia
 reconfigure!(runtime)        # Retry the retained configuration
