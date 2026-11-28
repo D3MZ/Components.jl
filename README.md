@@ -1,12 +1,14 @@
 # Components.jl
 
+[![CI](https://github.com/D3MZ/Components.jl/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/D3MZ/Components.jl/actions/workflows/ci.yml)
+
 Dependency composition and lifecycle management of Julia instances. Julia 1.13+, no runtime dependencies.
 
 ## Component
 
-$$
+```math
 v=(s,n,P,R,f)
-$$
+```
 
 | Symbol | Julia |
 |---|---|
@@ -18,11 +20,11 @@ $$
 
 The component identity is $(s,n)$. The service identity is $(s,T)$ for a Julia type $T$.
 
-$$
+```math
 f(x_1,\ldots,x_k)=(x,g)
 \qquad
 \forall T\in P:\ x\in T
-$$
+```
 
 Here $g$ is a zero-argument shutdown function. $P=\varnothing$ represents a contribution-only component.
 
@@ -30,17 +32,17 @@ Here $g$ is a zero-argument shutdown function. $P=\varnothing$ represents a cont
 
 Let $B$ be the partial map from scoped contracts to component identities. For each scope $s$ and contract $T$:
 
-$$
+```math
 B(s,T)=v \iff s_v=s \land T\in P_v
-$$
+```
 
 Each binding has at most one provider. Resolution selects the longest prefix of the requested scope that contains the exact contract:
 
-$$
+```math
 \rho(s,T)=B(p^*,T),
 \qquad
-p^*=\underset{p\preceq s,\ (p,T)\in\operatorname{dom}(B)}{\arg\max}\ |p|
-$$
+p^*=\underset{p\preceq s,\ (p,T)\in\mathrm{dom}(B)}{\arg\max}\ |p|
+```
 
 ```julia
 resolve(providers, scope::Tuple{}, contract) = providers[(scope, contract)]
@@ -51,15 +53,15 @@ resolve(providers, scope::Scope, contract) = get(() -> resolve(providers, Base.f
 
 Let $V$ be the component identities, and $D(v)$ the ordered sequence of resolved providers:
 
-$$
+```math
 D(v)=\bigl(\rho(s_v,T)\bigr)_{T\in R_v}
-$$
+```
 
 The dependency graph is acyclic. Its reflexive transitive closure is
 
-$$
+```math
 C(v)=\{v\}\cup\bigcup_{u\in D(v)}C(u).
-$$
+```
 
 ```julia
 ∪(Set{Key}((key,)), (closure!(closures, dependencies, dependency, (path..., key)) for dependency in dependencies[key])...)
@@ -69,43 +71,44 @@ Closures are memoized. Missing bindings, duplicate identities, duplicate provide
 
 ## Ordering
 
-$$
+```math
 u\in D(v)\implies C(u)\subsetneq C(v)
 \implies |C(u)|<|C(v)|
-$$
+```
 
 A topological ordering therefore follows directly from sorting by closure cardinality:
 
-$$
-\pi=\operatorname{sort}_{v\mapsto (|C(v)|,v)}(V).
-$$
+```math
+\pi=\mathrm{sort}_{v\mapsto (|C(v)|,v)}(V).
+```
 
 ```julia
 order = sort(keys(components); by=key -> (length(closures[key]), key))
 ```
 
-Initialization follows $\pi$; shutdown follows $\operatorname{reverse}(\pi)$.
+Initialization follows $\pi$; shutdown follows $\mathrm{reverse}(\pi)$.
 
-$$
+```math
 u\in D(v)\implies
-\operatorname{finish}(g_v)\leq\operatorname{start}(g_u).
-$$
+\mathrm{finish}(g_v)\leq\mathrm{start}(g_u).
+```
 
 ## Reconfiguration
 
 Given old and new configurations with vertex sets $V_0,V_1$, let $Q$ be the explicitly replaced identities.
 
-$$
-\Delta =
-Q\cup(V_0\triangle V_1)
-\cup\{v\in V_0\cap V_1:D_0(v)\ne D_1(v)\}.
-$$
+```math
+\begin{aligned}
+\Delta &= Q\cup(V_0\triangle V_1)
+\\     &\quad{}\cup\{v\in V_0\cap V_1:D_0(v)\ne D_1(v)\}.
+\end{aligned}
+```
 
 The affected identities are
 
-$$
+```math
 A=\Delta\cup\{v\in V_1:C_1(v)\cap\Delta\ne\varnothing\}.
-$$
+```
 
 ```julia
 changed = Set{Key}(replaced) ∪ symdiff(before, after) ∪ filter(key -> previous.dependencies[key] ≠ proposed.dependencies[key], before ∩ after)
@@ -114,12 +117,12 @@ affected = changed ∪ Set(key for (key, closure) in proposed.closures if !isdis
 
 Let $I$ be the identities of currently constructed instances, and let $\pi|_S$ denote restriction of a sequence to a set $S$.
 
-$$
+```math
 \begin{aligned}
-\mathrm{Stop}&=\operatorname{reverse}(\pi_0)|_{A\cap I}\\
-\mathrm{Start}&=\pi_1|_A
+\mathrm{Stop}  &= \mathrm{reverse}(\pi_0)|_{A\cap I}
+\\ \mathrm{Start} &= \pi_1|_A
 \end{aligned}
-$$
+```
 
 ```julia
 stop = filter(in(affected ∩ keys(state.instances)), reverse(previous.order))
@@ -134,17 +137,17 @@ For $n=|V|$, materialized closures require at most $O(n^2)$ space.
 
 For genuinely reversible state transformations $f_i$ with left inverses $g_i$:
 
-$$
-g_i\circ f_i=\operatorname{id}
-$$
+```math
+g_i\circ f_i=\mathrm{id}
+```
 
-$$
+```math
 F=f_n\circ\cdots\circ f_1,
 \qquad
 G=g_1\circ\cdots\circ g_n,
 \qquad
-G\circ F=\operatorname{id}.
-$$
+G\circ F=\mathrm{id}.
+```
 
 ```julia
 forward = ∘(reverse(effects)..., identity)
