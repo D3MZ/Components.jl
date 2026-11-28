@@ -51,74 +51,77 @@ function Configuration(declarations)
     closures = Dict{Key,Set{Key}}()
     foreach(key -> closure!(closures, dependencies, key), keys(components))
 
-    order = sort!(collect(keys(components)); by=key -> (length(closures[key]), key))
+    order = sort(keys(components); by=key -> (length(closures[key]), key))
 
     Configuration(components, providers, dependencies, closures, order)
 end
 
-mutable struct Runtime
+mutable struct State
     configuration::Configuration
     instances::Dict{Key,NamedTuple}
     generation::Int
-    gate::ReentrantLock
     status::Symbol
 end
 
-Runtime() = Runtime(Configuration(()), Dict{Key,NamedTuple}(), 0, ReentrantLock(), :ready)
+struct Runtime
+    state::Base.Lockable{State,ReentrantLock}
+end
 
-function reconcile!(runtime, proposed, replaced=())
-    previous = runtime.configuration
+Runtime() = Runtime(Base.Lockable(State(Configuration(()), Dict{Key,NamedTuple}(), 0, :ready)))
+
+function reconcile!(state::State, proposed::Configuration, replaced=())
+    previous = state.configuration
     before, after = keys(previous.components), keys(proposed.components)
 
     changed = Set{Key}(replaced) ∪ symdiff(before, after) ∪ filter(key -> previous.dependencies[key] ≠ proposed.dependencies[key], before ∩ after)
 
     affected = changed ∪ Set(key for (key, closure) in proposed.closures if !isdisjoint(closure, changed))
 
-    stop = filter(in(affected ∩ keys(runtime.instances)), reverse(previous.order))
+    stop = filter(in(affected ∩ keys(state.instances)), reverse(previous.order))
     start = filter(in(affected), proposed.order)
 
-    runtime.status = :changing
+    state.status = :changing
 
     try
         for key in stop
-            runtime.instances[key].shutdown()
-            delete!(runtime.instances, key)
+            state.instances[key].shutdown()
+            delete!(state.instances, key)
         end
 
-        runtime.configuration = proposed
+        state.configuration = proposed
 
         for key in start
             component = proposed.components[key]
-            dependencies = getproperty.(getindex.(Ref(runtime.instances), proposed.dependencies[key]), :value)
+            dependencies = map(dependency -> state.instances[dependency].value, proposed.dependencies[key])
             value, shutdown = component.start(dependencies...)
 
-            runtime.generation += 1
-            runtime.instances[key] = (; value, shutdown, generation=runtime.generation)
+            state.generation += 1
+            state.instances[key] = (; value, shutdown, generation=state.generation)
 
             all(contract -> value isa contract, component.provides) || throw(ArgumentError("Invalid contract: $key"))
         end
     catch
-        runtime.status = :failed
+        state.status = :failed
         rethrow()
     end
 
-    runtime.status = :ready
-    runtime
+    state.status = :ready
+    state
 end
 
 function reconfigure!(runtime, additions=(); remove=())
-    lock(runtime.gate) do
-        runtime.status === :ready || throw(ArgumentError("Runtime is $(runtime.status)"))
+    lock(runtime.state) do state
+        state.status === :ready || throw(ArgumentError("Runtime is $(state.status)"))
 
-        components = runtime.configuration.components
+        components = state.configuration.components
         removed = Set{Key}(remove)
-
         removed ⊆ keys(components) || throw(ArgumentError("Unknown components"))
 
         remaining = (components[key] for key in setdiff(keys(components), removed))
-
-        reconcile!(runtime, Configuration(Iterators.flatten((remaining, additions))), removed)
+        reconcile!(state, Configuration(Iterators.flatten((remaining, additions))), removed)
     end
+
+    runtime
 end
 
 register!(runtime::Runtime, components::Component...) = reconfigure!(runtime, components)
@@ -126,17 +129,17 @@ unregister!(runtime::Runtime, name::Symbol; scope=()) = reconfigure!(runtime; re
 replace!(runtime::Runtime, component::Component) = reconfigure!(runtime, (component,); remove=((component.scope, component.name),))
 
 function Base.getindex(runtime::Runtime, contract::Type, scope::Scope=())
-    lock(runtime.gate) do
-        runtime.status === :ready || throw(ArgumentError("Runtime is $(runtime.status)"))
-        runtime.instances[resolve(runtime.configuration.providers, scope, contract)].value
+    lock(runtime.state) do state
+        state.status === :ready || throw(ArgumentError("Runtime is $(state.status)"))
+        state.instances[resolve(state.configuration.providers, scope, contract)].value
     end
 end
 
 function Base.close(runtime::Runtime)
-    lock(runtime.gate) do
-        runtime.status === :changing && throw(ArgumentError("Reentrant shutdown"))
-        reconcile!(runtime, Configuration(()))
-        runtime.status = :closed
+    lock(runtime.state) do state
+        state.status === :changing && throw(ArgumentError("Reentrant shutdown"))
+        reconcile!(state, Configuration(()))
+        state.status = :closed
     end
 end
 
