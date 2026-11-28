@@ -4,7 +4,7 @@ import Base: replace!
 
 export Component, Runtime, register!, unregister!, replace!, reconfigure!, snapshot
 public dependencyclosures, dependencyclosure, dependentclosure, dependencylayer, isdependencyindependent, topologicalorder, dependencychanges
-public changedcomponents, affectedcomponents, activationorder, shutdownorder
+public changedcomponents, affectedcomponents, activationorder, shutdownorder, lifecycleplan
 
 const Scope = Tuple{Vararg{Symbol}}
 const Key = Tuple{Scope,Symbol}
@@ -97,6 +97,12 @@ function Configuration(declarations, realms=RealmMap())
     Configuration(components, providers, dependencies, closures, order, realms)
 end
 
+function lifecycleplan(previous::Configuration, proposed::Configuration, constructed, unavailable, replaced=())
+    changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, unavailable)
+    affected = affectedcomponents(proposed.closures, changed)
+    (; affected, stop=shutdownorder(previous.order, affected, constructed), start=activationorder(proposed.order, affected))
+end
+
 mutable struct State
     configuration::Configuration
     instances::Dict{Key,NamedTuple}
@@ -114,48 +120,46 @@ function Runtime(; isolated=(), realms=())
     Runtime(Base.Lockable(State(Configuration((), mapping), Dict{Key,NamedTuple}(), 0, :ready, Set{Key}())))
 end
 
-function reconcile!(state::State, proposed::Configuration, replaced=())
-    previous = state.configuration
-    changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, state.unavailable)
-    affected = affectedcomponents(proposed.closures, changed)
+lifecyclestatus(state::State) = get(Base.task_local_storage(), state, state.status)
 
-    stop = shutdownorder(previous.order, affected, keys(state.instances))
-    start = activationorder(proposed.order, affected)
-
-    state.status = :changing
-
-    try
-        for key in stop
-            invokelatest(state.instances[key].shutdown)
-            delete!(state.instances, key)
-        end
-
-        state.configuration = proposed
-
-        for key in start
-            component = proposed.components[key]
-            dependencies = map(dependency -> state.instances[dependency].value, proposed.dependencies[key])
-            value, shutdown = invokelatest(component.start, dependencies...)
-
-            state.generation += 1
-            state.instances[key] = (; value, shutdown, generation=state.generation)
-
-            all(contract -> value isa contract, component.provides) || throw(ArgumentError("Invalid contract: $key"))
-        end
-    catch
-        union!(state.unavailable, affected)
-        state.status = :failed
-        rethrow()
+function executelifecycle!(state::State, proposed::Configuration, plan)
+    for key in plan.stop
+        invokelatest(state.instances[key].shutdown)
+        delete!(state.instances, key)
     end
 
-    empty!(state.unavailable)
+    state.configuration = proposed
+
+    for key in plan.start
+        component = proposed.components[key]
+        dependencies = map(dependency -> state.instances[dependency].value, proposed.dependencies[key])
+        value, shutdown = invokelatest(component.start, dependencies...)
+
+        state.generation += 1
+        state.instances[key] = (; value, shutdown, generation=state.generation)
+
+        all(contract -> value isa contract, component.provides) || throw(ArgumentError("Invalid contract: $key"))
+    end
+end
+
+function reconcile!(state::State, proposed::Configuration, replaced=())
+    plan = lifecycleplan(state.configuration, proposed, keys(state.instances), state.unavailable, replaced)
+    union!(state.unavailable, plan.affected)
+    state.status = :failed
+
+    Base.task_local_storage(state, :changing) do
+        executelifecycle!(state, proposed, plan)
+    end
+
+    setdiff!(state.unavailable, plan.affected)
     state.status = :ready
     state
 end
 
 function reconfigure!(runtime, additions=(); remove=())
     lock(runtime.state) do state
-        state.status ∈ (:ready, :failed) || throw(ArgumentError("Runtime is $(state.status)"))
+        status = lifecyclestatus(state)
+        status ∈ (:ready, :failed) || throw(ArgumentError("Runtime is $status"))
 
         components = state.configuration.components
         removed = Set{Key}(remove)
@@ -174,7 +178,8 @@ replace!(runtime::Runtime, component::Component) = reconfigure!(runtime, (compon
 
 function Base.getindex(runtime::Runtime, contract::Type, scope::Scope=())
     lock(runtime.state) do state
-        state.status ∈ (:ready, :failed) || throw(ArgumentError("Runtime is $(state.status)"))
+        status = lifecyclestatus(state)
+        status ∈ (:ready, :failed) || throw(ArgumentError("Runtime is $status"))
         key = resolve(state.configuration.providers, scope, contract, state.configuration.realms)
         key ∉ state.unavailable || throw(ArgumentError("Unavailable component: $key"))
         state.instances[key].value
@@ -189,13 +194,13 @@ function snapshot(runtime::Runtime)
         active = Tuple(filter(in(setdiff(keys(state.instances), state.unavailable)), order))
         unavailable = Tuple(sort!(collect(state.unavailable)))
         dependencies = Tuple(key => Tuple(state.configuration.dependencies[key]) for key in order)
-        (; status=state.status, generation=state.generation, registered, constructed, active, unavailable, dependencies)
+        (; status=lifecyclestatus(state), generation=state.generation, registered, constructed, active, unavailable, dependencies)
     end
 end
 
 function Base.close(runtime::Runtime)
     lock(runtime.state) do state
-        state.status === :changing && throw(ArgumentError("Reentrant shutdown"))
+        lifecyclestatus(state) === :changing && throw(ArgumentError("Reentrant shutdown"))
         reconcile!(state, Configuration((), state.configuration.realms))
         state.status = :closed
     end
