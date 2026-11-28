@@ -362,3 +362,20 @@ end
         close(runtime)
     end
 end
+
+@testset "Dependency algebra" begin
+    dependencies = Dict(:journal => (), :logging => (), :sessions => (:journal,), :audit => (:journal,), :agent => (:sessions, :audit))
+    closures = Components.dependencyclosures(dependencies)
+
+    @test closures[:agent] == Set((:journal, :sessions, :audit, :agent))
+    @test Components.dependencyclosure(closures, (:agent, :logging)) == Set(keys(dependencies))
+    @test Components.dependentclosure(closures, Set((:journal,))) == Set((:journal, :sessions, :audit, :agent))
+    @test Components.dependencylayer(closures, 2) == Set((:sessions, :audit))
+    @test Components.isdependencyindependent(closures, :sessions, :audit)
+    @test !Components.isdependencyindependent(closures, :journal, :agent)
+    @test Components.topologicalorder(closures) == [:journal, :logging, :audit, :sessions, :agent]
+
+    proposed = merge(dependencies, Dict(:sessions => (:logging,), :tracing => ()))
+    delete!(proposed, :audit)
+    @test Components.dependencychanges(dependencies, proposed) == Set((:sessions, :audit, :tracing))
+end
