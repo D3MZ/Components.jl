@@ -164,12 +164,82 @@ end
         1, () -> (released[] = true)
     end
 
+    independent = Component(:independent; provides=(Int,)) do
+        7, Returns(nothing)
+    end
+
     try
+        register!(runtime, independent)
         @test_throws ArgumentError register!(runtime, invalid)
         @test_throws ArgumentError runtime[Journal]
+        @test runtime[Int] == 7
+        @test_throws ArgumentError register!(runtime, independent)
     finally
         close(runtime)
     end
 
     @test released[]
+end
+
+@testset "Batch reconfiguration" begin
+    runtime = Runtime()
+
+    journal = Component(:journal; provides=(Journal,)) do
+        MemoryJournal(1), Returns(nothing)
+    end
+
+    consumer = Component(:consumer; provides=(Consumer,), requires=(Journal,)) do journal
+        Consumer(journal), Returns(nothing)
+    end
+
+    replacement = Component(:replacement; provides=(Journal,)) do
+        MemoryJournal(2), Returns(nothing)
+    end
+
+    try
+        register!(runtime, consumer, journal)
+        original = runtime[Journal]
+
+        @test_throws KeyError unregister!(runtime, :journal)
+        @test runtime[Journal] === original
+
+        reconfigure!(runtime, (replacement,); remove=(((), :journal),))
+
+        @test runtime[Journal].version == 2
+        @test runtime[Consumer].journal === runtime[Journal]
+    finally
+        close(runtime)
+    end
+end
+
+@testset "Explicit isolation" begin
+    runtime = Runtime(; isolated=(((:experimental,), Journal),))
+
+    shared = Component(:journal; provides=(Journal, Resource)) do
+        MemoryJournal(1), Returns(nothing)
+    end
+
+    localjournal = Component(:journal; scope=(:experimental,), provides=(Journal,)) do
+        MemoryJournal(2), Returns(nothing)
+    end
+
+    consumer = Component(:consumer; scope=(:experimental, :child), provides=(Consumer,), requires=(Journal,)) do journal
+        Consumer(journal), Returns(nothing)
+    end
+
+    try
+        register!(runtime, shared)
+        @test_throws KeyError runtime[Journal, (:experimental, :child)]
+        @test runtime[Resource, (:experimental, :child)] === runtime[Journal]
+        @test_throws KeyError register!(runtime, consumer)
+
+        register!(runtime, localjournal, consumer)
+        @test runtime[Consumer, (:experimental, :child)].journal === runtime[Journal, (:experimental,)]
+        @test runtime[Journal].version == 1
+
+        @test_throws KeyError unregister!(runtime, :journal; scope=(:experimental,))
+        @test runtime[Journal, (:experimental,)].version == 2
+    finally
+        close(runtime)
+    end
 end
