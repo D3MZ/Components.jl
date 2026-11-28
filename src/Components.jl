@@ -2,7 +2,7 @@ module Components
 
 import Base: replace!
 
-export Component, Runtime, register!, unregister!, replace!
+export Component, Runtime, register!, unregister!, replace!, reconfigure!
 
 const Scope = Tuple{Vararg{Symbol}}
 const Key = Tuple{Scope,Symbol}
@@ -18,8 +18,14 @@ end
 
 Component(start, name::Symbol; scope=(), provides=(), requires=()) = Component(name, scope, provides, requires, start)
 
-resolve(providers, scope::Tuple{}, contract) = providers[(scope, contract)]
-resolve(providers, scope::Scope, contract) = get(() -> resolve(providers, Base.front(scope), contract), providers, (scope, contract))
+resolve(providers, scope::Tuple{}, contract, isolated) = providers[(scope, contract)]
+
+function resolve(providers, scope::Scope, contract, isolated)
+    get(providers, (scope, contract)) do
+        (scope, contract) ∉ isolated || throw(KeyError((scope, contract)))
+        resolve(providers, Base.front(scope), contract, isolated)
+    end
+end
 
 function closure!(closures, dependencies, key, path=())
     key ∉ path || throw(ArgumentError("Dependency cycle: $key"))
@@ -35,9 +41,10 @@ struct Configuration
     dependencies::Dict{Key,Vector{Key}}
     closures::Dict{Key,Set{Key}}
     order::Vector{Key}
+    isolated::Set{Binding}
 end
 
-function Configuration(declarations)
+function Configuration(declarations, isolated=Set{Binding}())
     entries = [(component.scope, component.name) => component for component in declarations]
     allunique(first.(entries)) || throw(ArgumentError("Duplicate components"))
 
@@ -46,14 +53,14 @@ function Configuration(declarations)
     allunique(first.(bindings)) || throw(ArgumentError("Duplicate providers"))
 
     providers = Dict{Binding,Key}(bindings)
-    dependencies = Dict(key => Key[resolve(providers, component.scope, contract) for contract in component.requires] for (key, component) in components)
+    dependencies = Dict(key => Key[resolve(providers, component.scope, contract, isolated) for contract in component.requires] for (key, component) in components)
 
     closures = Dict{Key,Set{Key}}()
     foreach(key -> closure!(closures, dependencies, key), keys(components))
 
     order = sort(keys(components); by=key -> (length(closures[key]), key))
 
-    Configuration(components, providers, dependencies, closures, order)
+    Configuration(components, providers, dependencies, closures, order, isolated)
 end
 
 mutable struct State
@@ -61,13 +68,14 @@ mutable struct State
     instances::Dict{Key,NamedTuple}
     generation::Int
     status::Symbol
+    unavailable::Set{Key}
 end
 
 struct Runtime
     state::Base.Lockable{State,ReentrantLock}
 end
 
-Runtime() = Runtime(Base.Lockable(State(Configuration(()), Dict{Key,NamedTuple}(), 0, :ready)))
+Runtime(; isolated=()) = Runtime(Base.Lockable(State(Configuration((), Set{Binding}(isolated)), Dict{Key,NamedTuple}(), 0, :ready, Set{Key}())))
 
 function reconcile!(state::State, proposed::Configuration, replaced=())
     previous = state.configuration
@@ -84,7 +92,7 @@ function reconcile!(state::State, proposed::Configuration, replaced=())
 
     try
         for key in stop
-            state.instances[key].shutdown()
+            invokelatest(state.instances[key].shutdown)
             delete!(state.instances, key)
         end
 
@@ -93,7 +101,7 @@ function reconcile!(state::State, proposed::Configuration, replaced=())
         for key in start
             component = proposed.components[key]
             dependencies = map(dependency -> state.instances[dependency].value, proposed.dependencies[key])
-            value, shutdown = component.start(dependencies...)
+            value, shutdown = invokelatest(component.start, dependencies...)
 
             state.generation += 1
             state.instances[key] = (; value, shutdown, generation=state.generation)
@@ -101,6 +109,7 @@ function reconcile!(state::State, proposed::Configuration, replaced=())
             all(contract -> value isa contract, component.provides) || throw(ArgumentError("Invalid contract: $key"))
         end
     catch
+        union!(state.unavailable, affected)
         state.status = :failed
         rethrow()
     end
@@ -118,7 +127,7 @@ function reconfigure!(runtime, additions=(); remove=())
         removed ⊆ keys(components) || throw(ArgumentError("Unknown components"))
 
         remaining = (components[key] for key in setdiff(keys(components), removed))
-        reconcile!(state, Configuration(Iterators.flatten((remaining, additions))), removed)
+        reconcile!(state, Configuration(Iterators.flatten((remaining, additions)), state.configuration.isolated), removed)
     end
 
     runtime
@@ -130,15 +139,17 @@ replace!(runtime::Runtime, component::Component) = reconfigure!(runtime, (compon
 
 function Base.getindex(runtime::Runtime, contract::Type, scope::Scope=())
     lock(runtime.state) do state
-        state.status === :ready || throw(ArgumentError("Runtime is $(state.status)"))
-        state.instances[resolve(state.configuration.providers, scope, contract)].value
+        state.status ∈ (:ready, :failed) || throw(ArgumentError("Runtime is $(state.status)"))
+        key = resolve(state.configuration.providers, scope, contract, state.configuration.isolated)
+        key ∉ state.unavailable || throw(ArgumentError("Unavailable component: $key"))
+        state.instances[key].value
     end
 end
 
 function Base.close(runtime::Runtime)
     lock(runtime.state) do state
         state.status === :changing && throw(ArgumentError("Reentrant shutdown"))
-        reconcile!(state, Configuration(()))
+        reconcile!(state, Configuration((), state.configuration.isolated))
         state.status = :closed
     end
 end
