@@ -36,18 +36,32 @@ Let $B$ be the partial map from scoped contracts to component identities. For ea
 B(s,T)=v \iff s_v=s \land T\in P_v
 ```
 
-Each binding has at most one provider. Resolution selects the longest prefix of the requested scope that contains the exact contract:
+Each binding has at most one provider. Let $H$ be the set of isolated scoped contracts. The deepest isolation boundary is
+
+```math
+b(s,T)=\underset{p\preceq s,\ (p,T)\in H\ \lor\ p=()}{\arg\max}\ |p|
+```
+
+Resolution selects the longest matching prefix at or below that boundary:
 
 ```math
 \rho(s,T)=B(p^*,T),
 \qquad
-p^*=\underset{p\preceq s,\ (p,T)\in\mathrm{dom}(B)}{\arg\max}\ |p|
+p^*=\underset{b(s,T)\preceq p\preceq s,\ (p,T)\in\mathrm{dom}(B)}{\arg\max}\ |p|
 ```
 
 ```julia
-resolve(providers, scope::Tuple{}, contract) = providers[(scope, contract)]
-resolve(providers, scope::Scope, contract) = get(() -> resolve(providers, Base.front(scope), contract), providers, (scope, contract))
+resolve(providers, scope::Tuple{}, contract, isolated) = providers[(scope, contract)]
+
+function resolve(providers, scope::Scope, contract, isolated)
+    get(providers, (scope, contract)) do
+        (scope, contract) ∉ isolated || throw(KeyError((scope, contract)))
+        resolve(providers, Base.front(scope), contract, isolated)
+    end
+end
 ```
+
+For example, `Runtime(; isolated=(((:experimental,), IO),))` prevents resolution of `IO` in the experimental scope and its descendants from falling back to the root. Other contracts retain normal inheritance. Isolation is fixed when the runtime is constructed.
 
 ## Dependency closure
 
@@ -156,6 +170,46 @@ backward = ∘(inverses..., identity)
 
 Lifecycle shutdown uses the same reverse-order principle. Disposal is not a guarantee of reversing external side effects.
 
+## Confluence
+
+Let $\simeq$ denote observational equivalence preserved by composition on the relevant states. For independent component effects:
+
+```math
+f_i\circ f_j\simeq f_j\circ f_i
+```
+
+With reversible effects:
+
+```math
+g_i\circ f_i\simeq\mathrm{id}
+\quad\Longrightarrow\quad
+g_i\circ f_j\circ f_i\simeq f_j
+```
+
+For valid topological orders of the same configuration, assuming termination and commuting independent effects:
+
+```math
+F_{\pi_1}(S)\simeq F_{\pi_2}(S)
+```
+
+Independence includes shared resources and external effects, not merely the absence of a dependency edge. These are component-author assumptions, not properties inferred or enforced by the engine. Instance generations and incidental diagnostics need not be observationally identical.
+
+## Failure boundary
+
+For an unsuccessful transition with affected identities $A$, the unavailable set $U$ becomes
+
+```math
+U'=U\cup A,
+\qquad
+I_{\mathrm{accessible}}=I\setminus U'.
+```
+
+```julia
+union!(state.unavailable, affected)
+```
+
+This conservatively quarantines the affected transition. Unaffected instances remain accessible. Further reconfiguration is disabled after a lifecycle failure; explicit shutdown remains available. This is not automatic component-local recovery.
+
 ## Synchronization
 
 Configuration changes and service lookups are serialized using `Base.Lockable`. Component work can execute independently.
@@ -166,7 +220,18 @@ lock(runtime.state) do state
 end
 ```
 
-An invalid configuration does not mutate active instances. A failed lifecycle transition marks the runtime failed; shutdown can still be attempted. No automatic rollback, cancellation, resource leasing or module unloading. Component authors own resource acquisition, cleanup and quiescence. Lifecycle callbacks must not reenter the runtime or wait on tasks that access it.
+An invalid configuration does not mutate active instances. No automatic rollback, cancellation, resource leasing or module unloading. Component authors own resource acquisition, cleanup and quiescence. Lifecycle callbacks must not reenter the runtime or wait on tasks that access it.
+
+## Dynamic code
+
+Lifecycle entry points use Julia's `invokelatest` to permit methods defined after the caller's world age.
+
+```julia
+value, shutdown = invokelatest(component.start, dependencies...)
+invokelatest(state.instances[key].shutdown)
+```
+
+Ordinary service calls use normal dispatch. The engine manages instances, not module loading or source-code reloading.
 
 ## Usage
 
@@ -199,7 +264,17 @@ close(runtime)
 
 `replace!` reconstructs the affected dependents. Different contract types and scopes may coexist; duplicate registration requires explicit replacement.
 
+Batch registration, removal and replacement validate one proposed graph:
+
+```julia
+reconfigure!(runtime, (newbuffer, newwriter); remove=(((), :buffer), ((), :writer)))
+```
+
+An identity present in both the removal and addition sets is replaced. The runtime does not pass through intermediate invalid configurations.
+
 ## Tests
+
+Test the engine's resolution, lifecycle ordering, replacement, isolation and failure handling; do not test elementary algebraic identities or arbitrary component behavior.
 
 ```sh
 julia --project -e 'using Pkg; Pkg.test()'
