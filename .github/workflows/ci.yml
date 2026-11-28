@@ -20,3 +20,5 @@ jobs:
         with:
           version: '1.13'
       - run: julia --project --color=yes -e 'using Pkg; Pkg.test()'
+        env:
+          JULIA_NUM_THREADS: '4'

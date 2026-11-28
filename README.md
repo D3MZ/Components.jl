@@ -342,6 +342,15 @@ The returned immutable named tuple contains status, generation, registered ident
 
 Configuration changes and service lookups are serialized using `Base.Lockable`. Component work can execute independently.
 
+Resolve several contracts from one configuration with a tuple lookup:
+
+```julia
+writer, buffer = runtime[(Writer, IO)]
+writer, buffer = runtime[(Writer, IO), (:experimental,)]
+```
+
+The tuple is captured under one lock, so concurrent reconfiguration cannot mix old and new instances within that lookup. Separate lookups may observe different configurations. The returned references are not resource leases; their owners still govern shutdown and quiescence.
+
 ```julia
 lock(runtime.state) do state
     # Validate configuration, then reconcile.
