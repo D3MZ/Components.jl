@@ -38,6 +38,7 @@ end
         @test trace == [:journalstart, :consumerstart]
         @test runtime[Consumer].journal === runtime[Journal]
         @test runtime[Resource] === runtime[Journal]
+        @test runtime[(Journal, Resource, Consumer)] == (runtime[Journal], runtime[Resource], runtime[Consumer])
 
         retained = runtime[Vector{Int}]
         original = runtime[Journal]
@@ -97,6 +98,7 @@ end
         register!(runtime, override)
 
         @test runtime[Consumer, (:experimental, :child)].journal === runtime[Journal, (:experimental,)]
+        @test runtime[(Journal, Consumer), (:experimental, :child)] == (runtime[Journal, (:experimental,)], runtime[Consumer, (:experimental, :child)])
         @test runtime[Journal].version == 1
         @test runtime[Journal, (:experimental,)].version == 2
 
@@ -122,6 +124,59 @@ end
     try
         @test_throws KeyError register!(runtime, left)
         @test_throws ArgumentError register!(runtime, left, right)
+    finally
+        close(runtime)
+    end
+end
+
+@testset "Atomic batch lookup" begin
+    runtime = Runtime()
+    initialized, release, requested = Channel{Nothing}(0), Channel{Nothing}(0), Channel{Nothing}(0)
+    started, finished = Channel{Int}(0), Channel{Int}(0)
+
+    journal = Component(:journal; provides=(Journal,)) do
+        MemoryJournal(1), Returns(nothing)
+    end
+    consumer = Component(:consumer; provides=(Consumer,), requires=(Journal,)) do journal
+        Consumer(journal), Returns(nothing)
+    end
+    replacement = Component(:journal; provides=(Journal,)) do
+        put!(initialized, nothing)
+        take!(release)
+        MemoryJournal(2), Returns(nothing)
+    end
+
+    try
+        register!(runtime, journal, consumer)
+        changing = Threads.@spawn replace!(runtime, replacement)
+        take!(initialized)
+        reading = Threads.@spawn begin
+            put!(requested, nothing)
+            runtime[(Journal, Consumer)]
+        end
+        take!(requested)
+        put!(release, nothing)
+        fetch(changing)
+        currentjournal, currentconsumer = fetch(reading)
+        @test currentjournal.version == 2
+        @test currentconsumer.journal === currentjournal
+
+        changing = Threads.@spawn for version in 3:1002
+            replacement = Component(:journal; provides=(Journal,)) do
+                MemoryJournal(version), Returns(nothing)
+            end
+            put!(started, version)
+            replace!(runtime, replacement)
+            put!(finished, version)
+        end
+        for version in 3:1002
+            @test take!(started) == version
+            currentjournal, currentconsumer = runtime[(Journal, Consumer)]
+            @test currentconsumer.journal === currentjournal
+            @test currentjournal.version ∈ (version - 1, version)
+            @test take!(finished) == version
+        end
+        fetch(changing)
     finally
         close(runtime)
     end
@@ -172,6 +227,7 @@ end
         register!(runtime, independent)
         @test_throws ArgumentError register!(runtime, invalid)
         @test_throws ArgumentError runtime[Journal]
+        @test_throws ArgumentError runtime[(Int, Journal)]
         @test runtime[Int] == 7
 
         failed = snapshot(runtime)

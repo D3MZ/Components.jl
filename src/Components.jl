@@ -186,6 +186,12 @@ function Base.getindex(runtime::Runtime, contract::Type, scope::Scope=())
     end
 end
 
+function Base.getindex(runtime::Runtime, contracts::Tuple{Vararg{Type}}, scope::Scope=())
+    lock(runtime.state) do state
+        map(contract -> runtime[contract, scope], contracts)
+    end
+end
+
 function snapshot(runtime::Runtime)
     lock(runtime.state) do state
         order = state.configuration.order
