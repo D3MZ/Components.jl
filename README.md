@@ -170,7 +170,7 @@ dependencylayer(closures::AbstractDict{K}, cardinality) where K = Set{K}(compone
 The dependency-independence predicate is
 
 ```math
-\operatorname{independent}(u,v)\iff u\notin C(v)\land v\notin C(u).
+\mathrm{independent}(u,v)\iff u\notin C(v)\land v\notin C(u).
 ```
 
 ```julia
