@@ -202,8 +202,9 @@ function dependencychanges(previous, proposed)
     symdiff(before, after) ∪ filter(component -> previous[component] ≠ proposed[component], before ∩ after)
 end
 
-changed = state.unavailable ∪ Set{Key}(replaced) ∪ dependencychanges(previous.dependencies, proposed.dependencies)
-affected = changed ∪ dependentclosure(proposed.closures, changed)
+changedcomponents(previous, proposed, replaced, unavailable) = unavailable ∪ replaced ∪ dependencychanges(previous, proposed)
+
+affectedcomponents(closures, changed) = changed ∪ dependentclosure(closures, changed)
 ```
 
 Let $I$ be the identities of currently constructed instances, and let $\pi|_S$ denote restriction of a sequence to a set $S$.
@@ -216,8 +217,19 @@ Let $I$ be the identities of currently constructed instances, and let $\pi|_S$ d
 ```
 
 ```julia
-stop = filter(in(affected ∩ keys(state.instances)), reverse(previous.order))
-start = filter(in(affected), proposed.order)
+activationorder(order, affected) = filter(in(affected), order)
+
+shutdownorder(order, affected, constructed) = reverse(activationorder(order, affected ∩ constructed))
+```
+
+Reconciliation applies the formulas:
+
+```julia
+changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, state.unavailable)
+affected = affectedcomponents(proposed.closures, changed)
+
+stop = shutdownorder(previous.order, affected, keys(state.instances))
+start = activationorder(proposed.order, affected)
 ```
 
 Stop all affected old instances before starting their replacements. Unaffected instances retain their identity. Each constructed instance receives a monotonically increasing generation.
