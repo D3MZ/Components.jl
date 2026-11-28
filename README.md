@@ -30,38 +30,62 @@ Here $g$ is a zero-argument shutdown function. $P=\varnothing$ represents a cont
 
 ## Resolution
 
-Let $B$ be the partial map from scoped contracts to component identities. For each scope $s$ and contract $T$:
+Let $M$ be a partial map from scoped contracts to named realms or canonical scopes. The effective binding is
 
 ```math
-B(s,T)=v \iff s_v=s \land T\in P_v
-```
-
-Each binding has at most one provider. Let $H$ be the set of isolated scoped contracts. The deepest isolation boundary is
-
-```math
-b(s,T)=\underset{p\preceq s,\ (p,T)\in H\ \lor\ p=()}{\arg\max}\ |p|
-```
-
-Resolution selects the longest matching prefix at or below that boundary:
-
-```math
-\rho(s,T)=B(p^*,T),
+r(s,T)=
+\begin{cases}
+M(s,T)&(s,T)\in\mathrm{dom}(M)\\
+s&\text{otherwise}
+\end{cases}
 \qquad
-p^*=\underset{b(s,T)\preceq p\preceq s,\ (p,T)\in\mathrm{dom}(B)}{\arg\max}\ |p|
+k(s,T)=(r(s,T),T).
 ```
 
 ```julia
-resolve(providers, scope::Tuple{}, contract, isolated) = providers[(scope, contract)]
+realmkey(realms, scope, contract) = (get(realms, (scope, contract), scope), contract)
+```
 
-function resolve(providers, scope::Scope, contract, isolated)
-    get(providers, (scope, contract)) do
-        (scope, contract) ∉ isolated || throw(KeyError((scope, contract)))
-        resolve(providers, Base.front(scope), contract, isolated)
+Each provided contract maps to its component identity:
+
+```math
+\forall T\in P_v:\ B(k(s_v,T))=v.
+```
+
+Each binding has at most one provider. The deepest explicitly mapped ancestor determines the fallback boundary:
+
+```math
+b(s,T)=\underset{p\preceq s,\ (p,T)\in\mathrm{dom}(M)\ \lor\ p=()}{\arg\max}\ |p|.
+```
+
+Resolution chooses the closest available binding at or below that boundary.
+
+```math
+\rho(s,T)=B(k(p^*,T)),
+\qquad
+p^*=\underset{b(s,T)\preceq p\preceq s,\ k(p,T)\in\mathrm{dom}(B)}{\arg\max}\ |p|.
+```
+
+```julia
+resolve(providers, scope::Tuple{}, contract, realms) = providers[realmkey(realms, scope, contract)]
+
+function resolve(providers, scope::Scope, contract, realms)
+    get(providers, realmkey(realms, scope, contract)) do
+        (scope, contract) ∉ keys(realms) || throw(KeyError((scope, contract)))
+        resolve(providers, Base.front(scope), contract, realms)
     end
 end
 ```
 
-For example, `Runtime(; isolated=(((:experimental,), IO),))` prevents resolution of `IO` in the experimental scope and its descendants from falling back to the root. Other contracts retain normal inheritance. Isolation is fixed when the runtime is constructed.
+Isolation is the special case $M(s,T)=s$. Shared realms are the case $M(s_1,T)=M(s_2,T)$. Both use the same map.
+
+```julia
+runtime = Runtime(; isolated=(((:experimental,), IO),))
+
+runtime = Runtime(; realms=(((:left,), IO) => :shared, ((:right,), IO) => :shared))
+```
+
+Named realms are separate from ordinary tuple scopes. Descendants inherit the closest mapped binding unless they have a nearer provider or mapping. An absent binding at a mapped boundary does not fall back to the root. Realm mappings are fixed at runtime construction; explicit mappings take precedence over isolation shorthand.
 
 ## Dependency closure
 
@@ -109,11 +133,11 @@ u\in D(v)\implies
 
 ## Reconfiguration
 
-Given old and new configurations with vertex sets $V_0,V_1$, let $Q$ be the explicitly replaced identities.
+Given old and new configurations with vertex sets $V_0,V_1$, let $Q$ be the explicitly replaced identities and $U$ the unavailable identities from previous failures.
 
 ```math
 \begin{aligned}
-\Delta &= Q\cup(V_0\triangle V_1)
+\Delta &= U\cup Q\cup(V_0\triangle V_1)
 \\     &\quad{}\cup\{v\in V_0\cap V_1:D_0(v)\ne D_1(v)\}.
 \end{aligned}
 ```
@@ -125,7 +149,7 @@ A=\Delta\cup\{v\in V_1:C_1(v)\cap\Delta\ne\varnothing\}.
 ```
 
 ```julia
-changed = Set{Key}(replaced) ∪ symdiff(before, after) ∪ filter(key -> previous.dependencies[key] ≠ proposed.dependencies[key], before ∩ after)
+changed = state.unavailable ∪ Set{Key}(replaced) ∪ symdiff(before, after) ∪ filter(key -> previous.dependencies[key] ≠ proposed.dependencies[key], before ∩ after)
 affected = changed ∪ Set(key for (key, closure) in proposed.closures if !isdisjoint(closure, changed))
 ```
 
@@ -208,7 +232,26 @@ I_{\mathrm{accessible}}=I\setminus U'.
 union!(state.unavailable, affected)
 ```
 
-This conservatively quarantines the affected transition. Unaffected instances remain accessible. Further reconfiguration is disabled after a lifecycle failure; explicit shutdown remains available. This is not automatic component-local recovery.
+This conservatively quarantines the affected transition. Unaffected instances remain accessible. Explicit reconfiguration includes $U$ in $\Delta$ and uses the same dependency ordering. On success:
+
+```math
+U'=\varnothing.
+```
+
+```julia
+reconfigure!(runtime)        # Retry the retained configuration
+replace!(runtime, component) # Repair and reconcile
+```
+
+If shutdown failed, the retained configuration is the previous graph; if initialization failed, it is the proposed graph. Constructed instances are stopped in reverse dependency order before reconstruction. Component authors own retry-safe cleanup. No automatic retries or rollback.
+
+## Introspection
+
+```julia
+snapshot(runtime)
+```
+
+The returned immutable named tuple contains status, generation, registered identities, constructed identities, accessible active identities, unavailable identities and resolved dependencies. It contains no mutable registry or service references.
 
 ## Synchronization
 
@@ -274,7 +317,7 @@ An identity present in both the removal and addition sets is replaced. The runti
 
 ## Tests
 
-Test the engine's resolution, lifecycle ordering, replacement, isolation and failure handling; do not test elementary algebraic identities or arbitrary component behavior.
+Test the engine's resolution, lifecycle ordering, replacement, isolation, recovery and failure handling; do not test elementary algebraic identities or arbitrary component behavior.
 
 ```sh
 julia --project -e 'using Pkg; Pkg.test()'
