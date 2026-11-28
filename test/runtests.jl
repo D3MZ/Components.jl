@@ -173,12 +173,26 @@ end
         @test_throws ArgumentError register!(runtime, invalid)
         @test_throws ArgumentError runtime[Journal]
         @test runtime[Int] == 7
-        @test_throws ArgumentError register!(runtime, independent)
+
+        failed = snapshot(runtime)
+        @test failed.status === :failed
+        @test failed.active == (((), :independent),)
+        @test failed.unavailable == (((), :journal),)
+
+        valid = Component(:journal; provides=(Journal,)) do
+            MemoryJournal(2), Returns(nothing)
+        end
+
+        replace!(runtime, valid)
+        @test released[]
+        @test runtime[Journal].version == 2
+        @test runtime[Int] == 7
+        @test snapshot(runtime).status === :ready
+        @test snapshot(runtime).unavailable == ()
+        @test failed.status === :failed
     finally
         close(runtime)
     end
-
-    @test released[]
 end
 
 @testset "Batch reconfiguration" begin
@@ -239,6 +253,111 @@ end
 
         @test_throws KeyError unregister!(runtime, :journal; scope=(:experimental,))
         @test runtime[Journal, (:experimental,)].version == 2
+    finally
+        close(runtime)
+    end
+end
+
+@testset "Retry initialization" begin
+    runtime = Runtime()
+    attempts = Ref(0)
+    journal = Component(:journal; provides=(Journal,)) do
+        attempts[] += 1
+        attempts[] == 1 && error("Transient initialization failure")
+        MemoryJournal(1), Returns(nothing)
+    end
+
+    consumer = Component(:consumer; provides=(Consumer,), requires=(Journal,)) do journal
+        Consumer(journal), Returns(nothing)
+    end
+
+    try
+        @test_throws ErrorException register!(runtime, consumer, journal)
+        @test snapshot(runtime).constructed == ()
+        @test_throws ArgumentError runtime[Consumer]
+
+        reconfigure!(runtime)
+        @test runtime[Consumer].journal === runtime[Journal]
+        @test snapshot(runtime).status === :ready
+    finally
+        close(runtime)
+    end
+end
+
+@testset "Retry shutdown" begin
+    runtime = Runtime()
+    attempts = Ref(0)
+    trace = Symbol[]
+
+    journal = Component(:journal; provides=(Journal,)) do
+        MemoryJournal(1), () -> push!(trace, :journal)
+    end
+
+    consumer = Component(:consumer; provides=(Consumer,), requires=(Journal,)) do journal
+        Consumer(journal), () -> begin
+            attempts[] += 1
+            attempts[] == 1 && error("Transient shutdown failure")
+            push!(trace, :consumer)
+        end
+    end
+
+    replacement = Component(:journal; provides=(Journal,)) do
+        MemoryJournal(2), Returns(nothing)
+    end
+
+    try
+        register!(runtime, journal, consumer)
+        @test_throws ErrorException replace!(runtime, replacement)
+        @test trace == Symbol[]
+        @test snapshot(runtime).constructed == (((), :journal), ((), :consumer))
+
+        replace!(runtime, replacement)
+        @test trace == [:consumer, :journal]
+        @test runtime[Consumer].journal === runtime[Journal]
+        @test runtime[Journal].version == 2
+    finally
+        close(runtime)
+    end
+end
+
+@testset "Shared realms" begin
+    runtime = Runtime(; realms=(((:left,), Journal) => :shared, ((:right,), Journal) => :shared))
+
+    root = Component(:journal; provides=(Journal, Resource)) do
+        MemoryJournal(1), Returns(nothing)
+    end
+
+    shared = Component(:journal; scope=(:left,), provides=(Journal,)) do
+        MemoryJournal(2), Returns(nothing)
+    end
+
+    consumer = Component(:consumer; scope=(:right, :child), provides=(Consumer,), requires=(Journal,)) do journal
+        Consumer(journal), Returns(nothing)
+    end
+
+    duplicate = Component(:journal; scope=(:right,), provides=(Journal,)) do
+        error("Duplicate realm provider must not initialize")
+    end
+
+    replacement = Component(:journal; scope=(:left,), provides=(Journal,)) do
+        MemoryJournal(3), Returns(nothing)
+    end
+
+    try
+        register!(runtime, root)
+        @test_throws KeyError runtime[Journal, (:right, :child)]
+        @test runtime[Resource, (:right, :child)] === runtime[Journal]
+
+        register!(runtime, shared, consumer)
+        @test runtime[Consumer, (:right, :child)].journal === runtime[Journal, (:left,)]
+        @test_throws ArgumentError register!(runtime, duplicate)
+
+        original = runtime[Journal]
+        replace!(runtime, replacement)
+        @test runtime[Consumer, (:right, :child)].journal === runtime[Journal, (:left,)]
+        @test runtime[Journal, (:right,)].version == 3
+        @test runtime[Journal] === original
+        @test_throws KeyError unregister!(runtime, :journal; scope=(:left,))
     finally
         close(runtime)
     end
