@@ -105,7 +105,7 @@ C(v)=\{v\}\cup\bigcup_{u\in D(v)}C(u).
 ∪(Set{K}((component,)), (dependencyclosure!(closures, dependencies, dependency, (path..., component)) for dependency in dependencies[component])...)
 ```
 
-`dependencyclosures(dependencies)` computes and memoizes $C(v)$ for every vertex. Missing bindings, duplicate identities, duplicate providers and cycles invalidate the configuration before initialization or teardown.
+`dependencyclosures(dependencies)` computes and memoizes $C(v)$ for every vertex. The strict runtime rejects missing bindings and cycles before initialization or teardown. Deferred mode instead retains unsupported components. Duplicate identities and providers are rejected in both modes. Closure queries are available explicitly but the runtime does not materialize them.
 
 For a selection $S\subseteq V$, the required dependency closure is
 
@@ -148,7 +148,7 @@ A topological ordering therefore follows directly from sorting by closure cardin
 topologicalorder(closures) = sort(keys(closures); by=component -> (length(closures[component]), component))
 ```
 
-Initialization follows $\pi$; shutdown follows $\mathrm{reverse}(\pi)$.
+The runtime computes its own topological order by dependency depth and identity using a reverse-adjacency readiness worklist. Initialization follows that order; shutdown follows its reverse. Closure-cardinality order above remains available as an explicit query. Independent components can therefore have a different relative lifecycle order.
 
 ```math
 u\in D(v)\implies
@@ -227,14 +227,15 @@ The lifecycle plan is a pure function of the two configurations and the instance
 ```julia
 function lifecycleplan(previous::Configuration, proposed::Configuration, constructed, unavailable, replaced=())
     changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, unavailable)
-    affected = affectedcomponents(proposed.closures, changed)
+    changed = changed ∪ symdiff(previous.waiting, proposed.waiting)
+    affected = affectedby(proposed.dependents, changed)
     (; affected, stop=shutdownorder(previous.order, affected, constructed), start=activationorder(proposed.order, affected))
 end
 ```
 
 Stop all affected old instances before starting their replacements. Unaffected instances retain their identity. Each constructed instance receives a monotonically increasing generation.
 
-For $n=|V|$, materialized closures require at most $O(n^2)$ space.
+Explicit closure queries can require $O(n^2)$ space. Runtime configuration retains only direct and reverse edges, readiness order and waiting identities, using $O(|V|+|E|)$ graph storage (excluding contract and instance data). Each configuration still rebuilds direct edges.
 
 ## Reversible effects
 
@@ -282,6 +283,26 @@ F_{\pi_1}(S)\simeq F_{\pi_2}(S)
 ```
 
 Independence includes shared resources and external effects, not merely the absence of a dependency edge. These are component-author assumptions, not properties inferred or enforced by the engine. Instance generations and incidental diagnostics need not be observationally identical.
+
+## Deferred satisfaction
+
+```julia
+runtime = Runtime(; deferred=true)
+register!(runtime, writer)
+snapshot(runtime).waiting
+register!(runtime, buffer)
+unregister!(runtime, :buffer)
+```
+
+Unsupported components remain registered but inactive. A new provider activates its supported dependents; removing a provider drains dependent instances before removing it. Cycles and missing dependencies remain waiting. Strict registration is still the default. Scope fallback and explicit isolation boundaries are unchanged.
+
+## Staged initialization
+
+```julia
+component = Component(staged(acquire, configure, initialize), :resource; provides=(Resource,))
+```
+
+The first stage receives injected dependencies; later stages receive the previous value. Each returns its next value and a zero-argument recovery callback. Completed stages recover in reverse order if a later stage throws, and form an idempotent shutdown on success. A failed shutdown callback is retained for retry; earlier successful shutdown callbacks are not repeated. If initialization and recovery both fail, both exceptions propagate. Stages must recover any work that throws before yielding an inverse.
 
 ## Failure boundary
 
@@ -336,7 +357,7 @@ If shutdown failed, the retained configuration is the previous graph; if initial
 snapshot(runtime)
 ```
 
-The returned immutable named tuple contains status, generation, registered identities, constructed identities, accessible active identities, unavailable identities and resolved dependencies. It contains no mutable registry or service references.
+The returned immutable named tuple contains status, generation, registered identities, constructed identities, accessible active identities, unavailable identities, resolved dependencies and waiting identities. It contains no mutable registry or service references.
 
 ## Synchronization
 
@@ -417,4 +438,4 @@ Test the engine's resolution, lifecycle ordering, replacement, isolation, recove
 julia --project -e 'using Pkg; Pkg.test()'
 ```
 
-[Implementation](src/Components.jl) · [Contract tests](test/runtests.jl) · [Cordis](https://arxiv.org/abs/2608.25512) · [Julia synchronization](https://docs.julialang.org/en/v1.13/base/parallel/) · [Julia sorting](https://docs.julialang.org/en/v1.13/base/sort/)
+[Reactive benchmarks](benchmark/reactive/run.jl) · [Implementation](src/Components.jl) · [Contract tests](test/runtests.jl) · [Cordis](https://arxiv.org/abs/2608.25512) · [Julia synchronization](https://docs.julialang.org/en/v1.13/base/parallel/) · [Julia sorting](https://docs.julialang.org/en/v1.13/base/sort/)
