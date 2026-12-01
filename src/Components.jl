@@ -2,7 +2,7 @@ module Components
 
 import Base: replace!
 
-export Component, Runtime, register!, unregister!, replace!, reconfigure!, snapshot
+export Component, Runtime, register!, unregister!, replace!, reconfigure!, snapshot, staged
 public dependencyclosures, dependencyclosure, dependentclosure, dependencylayer, isdependencyindependent, topologicalorder, dependencychanges
 public changedcomponents, affectedcomponents, activationorder, shutdownorder, lifecycleplan
 
@@ -23,14 +23,15 @@ Component(start, name::Symbol; scope=(), provides=(), requires=()) = Component(n
 
 realmkey(realms, scope, contract) = (get(realms, (scope, contract), scope), contract)
 
-resolve(providers, scope::Tuple{}, contract, realms) = providers[realmkey(realms, scope, contract)]
+findprovider(providers, scope::Tuple{}, contract, realms) = get(providers, realmkey(realms, scope, contract), nothing)
 
-function resolve(providers, scope::Scope, contract, realms)
+function findprovider(providers, scope::Scope, contract, realms)
     get(providers, realmkey(realms, scope, contract)) do
-        (scope, contract) ∉ keys(realms) || throw(KeyError((scope, contract)))
-        resolve(providers, Base.front(scope), contract, realms)
+        (scope, contract) ∈ keys(realms) ? nothing : findprovider(providers, Base.front(scope), contract, realms)
     end
 end
+
+resolve(providers, scope, contract, realms) = @something findprovider(providers, scope, contract, realms) throw(KeyError((scope, contract)))
 
 # Dependency algebra
 
@@ -71,16 +72,60 @@ activationorder(order, affected) = filter(in(affected), order)
 
 shutdownorder(order, affected, constructed) = reverse(activationorder(order, affected ∩ constructed))
 
+function dependencyplan(dependencies::AbstractDict{K}, blocked::AbstractSet{K}) where K
+    dependents = Dict{K,Vector{K}}()
+    pending = Dict{K,Int}()
+    depth = Dict{K,Int}()
+    for (component, required) in dependencies
+        pending[component] = length(required) + (component ∈ blocked)
+        depth[component] = 1
+        for dependency in required
+            push!(get!(() -> K[], dependents, dependency), component)
+        end
+    end
+
+    ready = K[component for (component, count) in pending if iszero(count)]
+    order = K[]
+    while !isempty(ready)
+        component = pop!(ready)
+        push!(order, component)
+        for dependent in get(dependents, component, ())
+            depth[dependent] = max(depth[dependent], depth[component] + 1)
+            pending[dependent] -= 1
+            iszero(pending[dependent]) && push!(ready, dependent)
+        end
+    end
+    sort!(order; by=component -> (depth[component], component))
+    (; dependents, order, waiting=setdiff(keys(dependencies), order))
+end
+
+function affectedby(dependents::AbstractDict{K}, changed) where K
+    affected = Set{K}(changed)
+    pending = collect(affected)
+    while !isempty(pending)
+        for dependent in get(dependents, pop!(pending), ())
+            dependent ∈ affected && continue
+            push!(affected, dependent)
+            push!(pending, dependent)
+        end
+    end
+    affected
+end
+
+validatewaiting(::typeof(resolve), waiting) = isempty(waiting) || throw(ArgumentError("Dependency cycle"))
+validatewaiting(::typeof(findprovider), waiting) = nothing
+
 struct Configuration
     components::Dict{Key,Component}
     providers::Dict{Binding,Key}
     dependencies::Dict{Key,Vector{Key}}
-    closures::Dict{Key,Set{Key}}
+    dependents::Dict{Key,Vector{Key}}
     order::Vector{Key}
+    waiting::Set{Key}
     realms::RealmMap
 end
 
-function Configuration(declarations, realms=RealmMap())
+function Configuration(declarations, realms=RealmMap(), resolution=resolve)
     entries = [(component.scope, component.name) => component for component in declarations]
     allunique(first.(entries)) || throw(ArgumentError("Duplicate components"))
 
@@ -89,18 +134,55 @@ function Configuration(declarations, realms=RealmMap())
     allunique(first.(bindings)) || throw(ArgumentError("Duplicate providers"))
 
     providers = Dict{Binding,Key}(bindings)
-    dependencies = Dict(key => Key[resolve(providers, component.scope, contract, realms) for contract in component.requires] for (key, component) in components)
+    dependencies = Dict{Key,Vector{Key}}()
+    blocked = Set{Key}()
+    for (key, component) in components
+        required = map(contract -> resolution(providers, component.scope, contract, realms), component.requires)
+        dependencies[key] = Key[provider for provider in required if !isnothing(provider)]
+        any(isnothing, required) && push!(blocked, key)
+    end
 
-    closures = dependencyclosures(dependencies)
-    order = topologicalorder(closures)
-
-    Configuration(components, providers, dependencies, closures, order, realms)
+    (; dependents, order, waiting) = dependencyplan(dependencies, blocked)
+    validatewaiting(resolution, waiting)
+    Configuration(components, providers, dependencies, dependents, order, waiting, realms)
 end
 
 function lifecycleplan(previous::Configuration, proposed::Configuration, constructed, unavailable, replaced=())
-    changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, unavailable)
-    affected = affectedcomponents(proposed.closures, changed)
+    changed = changedcomponents(previous.dependencies, proposed.dependencies, replaced, unavailable) ∪ symdiff(previous.waiting, proposed.waiting)
+    affected = affectedby(proposed.dependents, changed)
     (; affected, stop=shutdownorder(previous.order, affected, constructed), start=activationorder(proposed.order, affected))
+end
+
+function recoverstages!(inverses)
+    while !isempty(inverses)
+        invokelatest(last(inverses))
+        pop!(inverses)
+    end
+    nothing
+end
+
+function landstage!(inverses, stage, arguments...)
+    value, inverse = invokelatest(stage, arguments...)
+    push!(inverses, inverse)
+    value
+end
+
+function staged(firststage, stages...)
+    function initialize(dependencies...)
+        inverses = sizehint!(Any[], 1 + length(stages))
+        try
+            value = landstage!(inverses, firststage, dependencies...)
+            value = foldl((current, stage) -> landstage!(inverses, stage, current), stages; init=value)
+            value, () -> recoverstages!(inverses)
+        catch exception
+            try
+                recoverstages!(inverses)
+            catch recovery
+                throw(CompositeException(Any[exception, recovery]))
+            end
+            rethrow()
+        end
+    end
 end
 
 mutable struct State
@@ -111,13 +193,15 @@ mutable struct State
     unavailable::Set{Key}
 end
 
-struct Runtime
+struct Runtime{F}
     state::Base.Lockable{State,ReentrantLock}
+    resolution::F
 end
 
-function Runtime(; isolated=(), realms=())
+function Runtime(; isolated=(), realms=(), deferred=false)
     mapping = merge(RealmMap(binding => first(binding) for binding in isolated), RealmMap(realms))
-    Runtime(Base.Lockable(State(Configuration((), mapping), Dict{Key,NamedTuple}(), 0, :ready, Set{Key}())))
+    resolution = deferred ? findprovider : resolve
+    Runtime(Base.Lockable(State(Configuration((), mapping, resolution), Dict{Key,NamedTuple}(), 0, :ready, Set{Key}())), resolution)
 end
 
 lifecyclestatus(state::State) = get(Base.task_local_storage(), state, state.status)
@@ -166,7 +250,7 @@ function reconfigure!(runtime, additions=(); remove=())
         removed ⊆ keys(components) || throw(ArgumentError("Unknown components"))
 
         remaining = (components[key] for key in setdiff(keys(components), removed))
-        reconcile!(state, Configuration(Iterators.flatten((remaining, additions)), state.configuration.realms), removed)
+        reconcile!(state, Configuration(Iterators.flatten((remaining, additions)), state.configuration.realms, runtime.resolution), removed)
     end
 
     runtime
@@ -181,7 +265,7 @@ function Base.getindex(runtime::Runtime, contract::Type, scope::Scope=())
         status = lifecyclestatus(state)
         status ∈ (:ready, :failed) || throw(ArgumentError("Runtime is $status"))
         key = resolve(state.configuration.providers, scope, contract, state.configuration.realms)
-        key ∉ state.unavailable || throw(ArgumentError("Unavailable component: $key"))
+        key ∉ state.unavailable && key ∉ state.configuration.waiting || throw(ArgumentError("Unavailable component: $key"))
         state.instances[key].value
     end
 end
@@ -195,19 +279,20 @@ end
 function snapshot(runtime::Runtime)
     lock(runtime.state) do state
         order = state.configuration.order
-        registered = Tuple(order)
+        waiting = Tuple(sort!(collect(state.configuration.waiting)))
+        registered = (order..., waiting...)
         constructed = Tuple(filter(in(keys(state.instances)), order))
         active = Tuple(filter(in(setdiff(keys(state.instances), state.unavailable)), order))
         unavailable = Tuple(sort!(collect(state.unavailable)))
-        dependencies = Tuple(key => Tuple(state.configuration.dependencies[key]) for key in order)
-        (; status=lifecyclestatus(state), generation=state.generation, registered, constructed, active, unavailable, dependencies)
+        dependencies = Tuple(key => Tuple(state.configuration.dependencies[key]) for key in registered)
+        (; status=lifecyclestatus(state), generation=state.generation, registered, constructed, active, unavailable, dependencies, waiting)
     end
 end
 
 function Base.close(runtime::Runtime)
     lock(runtime.state) do state
         lifecyclestatus(state) === :changing && throw(ArgumentError("Reentrant shutdown"))
-        reconcile!(state, Configuration((), state.configuration.realms))
+        reconcile!(state, Configuration((), state.configuration.realms, runtime.resolution))
         state.status = :closed
     end
 end

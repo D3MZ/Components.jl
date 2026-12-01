@@ -1,0 +1,11 @@
+[deps]
+BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
+Components = "1f1b981e-f481-4bd5-8327-070221be6613"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+
+[sources]
+Components = {path = "../.."}
+
+[compat]
+BenchmarkTools = "1"
+julia = "1.13"
