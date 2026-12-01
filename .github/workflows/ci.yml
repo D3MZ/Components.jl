@@ -22,3 +22,7 @@ jobs:
       - run: julia --project --color=yes -e 'using Pkg; Pkg.test()'
         env:
           JULIA_NUM_THREADS: '4'
+      - name: Benchmark dependency closure
+        run: |
+          julia --project=benchmark --startup-file=no -e 'using Pkg; Pkg.instantiate()'
+          julia --project=benchmark --startup-file=no --threads=1 benchmark/run.jl

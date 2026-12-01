@@ -34,17 +34,31 @@ end
 
 # Dependency algebra
 
-function dependencyclosure!(closures::AbstractDict{K,Set{K}}, dependencies, component, path=()) where K
-    component ∉ path || throw(ArgumentError("Dependency cycle: $component"))
-
-    get!(closures, component) do
-        ∪(Set{K}((component,)), (dependencyclosure!(closures, dependencies, dependency, (path..., component)) for dependency in dependencies[component])...)
-    end
-end
-
 function dependencyclosures(dependencies::AbstractDict{K}) where K
     closures = Dict{K,Set{K}}()
-    foreach(component -> dependencyclosure!(closures, dependencies, component), keys(dependencies))
+    dependents = Dict{K,Vector{K}}()
+    pending = Dict{K,Int}()
+
+    for (component, required) in dependencies
+        pending[component] = length(required)
+        for dependency in required
+            haskey(dependencies, dependency) || throw(KeyError(dependency))
+            push!(get!(() -> K[], dependents, dependency), component)
+        end
+    end
+
+    ready = K[component for (component, count) in pending if iszero(count)]
+    while !isempty(ready)
+        component = pop!(ready)
+        closure = Set{K}((component,))
+        foreach(dependency -> union!(closure, closures[dependency]), dependencies[component])
+        closures[component] = closure
+        for dependent in get(dependents, component, ())
+            pending[dependent] -= 1
+            iszero(pending[dependent]) && push!(ready, dependent)
+        end
+    end
+    length(closures) == length(dependencies) || throw(ArgumentError("Dependency cycle"))
     closures
 end
 
