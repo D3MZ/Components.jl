@@ -102,10 +102,11 @@ C(v)=\{v\}\cup\bigcup_{u\in D(v)}C(u).
 ```
 
 ```julia
-∪(Set{K}((component,)), (dependencyclosure!(closures, dependencies, dependency, (path..., component)) for dependency in dependencies[component])...)
+closure = Set{K}((component,))
+foreach(dependency -> union!(closure, closures[dependency]), dependencies[component])
 ```
 
-`dependencyclosures(dependencies)` computes and memoizes $C(v)$ for every vertex. Missing bindings, duplicate identities, duplicate providers and cycles invalidate the configuration before initialization or teardown.
+`dependencyclosures(dependencies)` computes $C(v)$ for every vertex with a reverse-adjacency worklist. A vertex is processed once all its direct dependencies have been processed; the final lifecycle order still uses closure cardinality and identity. Missing bindings, duplicate identities, duplicate providers and cycles invalidate the configuration before initialization or teardown.
 
 For a selection $S\subseteq V$, the required dependency closure is
 
@@ -417,4 +418,4 @@ Test the engine's resolution, lifecycle ordering, replacement, isolation, recove
 julia --project -e 'using Pkg; Pkg.test()'
 ```
 
-[Implementation](src/Components.jl) · [Contract tests](test/runtests.jl) · [Cordis](https://arxiv.org/abs/2608.25512) · [Julia synchronization](https://docs.julialang.org/en/v1.13/base/parallel/) · [Julia sorting](https://docs.julialang.org/en/v1.13/base/sort/)
+[Closure benchmarks](benchmark/run.jl) · [Implementation](src/Components.jl) · [Contract tests](test/runtests.jl) · [Cordis](https://arxiv.org/abs/2608.25512) · [Julia synchronization](https://docs.julialang.org/en/v1.13/base/parallel/) · [Julia sorting](https://docs.julialang.org/en/v1.13/base/sort/)
